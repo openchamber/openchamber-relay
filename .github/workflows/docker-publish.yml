@@ -1,4 +1,6 @@
 # Publishes the relay image to GitHub Container Registry on tags (v*) and on main.
+# A weekly scheduled run rebuilds main on a freshly pulled node:24-alpine, so Node and Alpine
+# security patches reach `latest` without waiting for a code change.
 # Pull with: docker pull ghcr.io/openchamber/openchamber-relay:latest
 
 name: Publish Docker image
@@ -7,6 +9,9 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
 
 jobs:
   validate:
@@ -41,6 +46,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          pull: true
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

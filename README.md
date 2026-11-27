@@ -61,6 +61,8 @@ docker run -d -p 8788:8788 --name openchamber-relay \
 
 Or build locally: `docker build -t openchamber-relay . && docker run -d -p 8788:8788 openchamber-relay`.
 
+The image is rebuilt every Monday on the latest `node:24-alpine`, so Node and Alpine security patches land in `latest` within a week. To pick them up, `docker pull ghcr.io/openchamber/openchamber-relay:latest` and recreate the container. A local build, including the compose file below, gets them with `docker build --pull` or `docker compose build --pull && docker compose up -d`.
+
 The relay listens for plain HTTP/WS on port 8788 — **terminate TLS in front of it** (OpenChamber connects over `wss://`). [`deploy/docker-compose.yml`](deploy/docker-compose.yml) is a complete production setup with Caddy doing automatic Let's Encrypt certificates:
 
 ```sh
@@ -159,7 +161,8 @@ The smoke suite checks hosts and clients with and without app metadata,
 including mixed old/new connections, and an encrypted share round trip. CI runs it against the Node server,
 `wrangler dev`, and the Docker image on pull requests. Pushes to `main` and
 `v*` tags run the same reusable CI workflow before publishing. Docker images
-are published only after every check passes for that same commit.
+are published only after every check passes for that same commit. A weekly
+scheduled run repeats this for `main` on a freshly pulled base image.
 
 ## License
 
