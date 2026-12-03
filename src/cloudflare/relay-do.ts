@@ -32,6 +32,7 @@ import {
   STUCK_CONTROL_MS,
 } from '../core/protocol';
 import { SHARE_STATE_PATH } from '../core/share/limits';
+import { HOOK_EVENT_PATH } from '../core/hooks/limits';
 
 // The relay worker env visible to the DO. DB is the shared openchamber-metrics D1 (relay_* tables).
 export type Env = {
@@ -225,6 +226,12 @@ export class RelayDurableObject implements DurableObject {
       if (body && typeof body.shareId === 'string') {
         this.notifyControl({ type: 'share-state', shareId: body.shareId });
       }
+      return new Response(null, { status: 204 });
+    }
+    // Internal nudge from the HookMailboxDurableObject: an event for one of the host's webhooks
+    // is waiting, so the live host collects it now instead of on its next poll.
+    if (new URL(request.url).pathname === HOOK_EVENT_PATH && request.method === 'POST') {
+      this.notifyControl({ type: 'hook-event' });
       return new Response(null, { status: 204 });
     }
 

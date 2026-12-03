@@ -1,8 +1,8 @@
 // OpenChamber private relay — standalone Node adapter (Layer 1 of the relay protocol).
 // A single long-lived process holding one RelayRoom per serverId. Same wire contract as the
 // Cloudflare Worker adapter: /health, /ws (validated + host-authenticated upgrades), an
-// optional signed /usage/:serverId read backed by SQLite instead of D1, and encrypted shares
-// (/p) stored as files instead of Durable Objects + R2.
+// optional signed /usage/:serverId read backed by SQLite instead of D1, encrypted shares (/p)
+// and the webhook mailbox (/h), both stored as files instead of Durable Objects + R2.
 //
 // Configuration (env):
 //   PORT            listen port (default 8788)
@@ -11,6 +11,13 @@
 //   RELAY_SHARE_DIR directory for encrypted shares (default: shares/ next to RELAY_USAGE_DB,
 //                   else ./data/shares)
 //   SHARE_ORIGIN    public origin for share links (optional; default: the origin the host called)
+//   RELAY_HOOK_DIR  directory for the webhook mailbox (default: hooks/ next to RELAY_USAGE_DB,
+//                   else ./data/hooks)
+//   RELAY_HOOKS     set to "off" to turn the webhook mailbox off (/h answers 404)
+//   RELAY_HOOK_MAX_MB, RELAY_HOOK_MAX_EVENTS, RELAY_HOOK_MAX_MAILBOXES
+//                   relay-wide mailbox limits (default 1024 MB, 20000 events, 10000 hosts)
+//   RELAY_HOOK_IDLE_DAYS
+//                   days without a sync before a host's registration is dropped (default 30)
 //
 // Run behind a TLS-terminating reverse proxy (Caddy, Traefik, nginx) — OpenChamber hosts and
 // clients connect over wss://.
@@ -29,6 +36,9 @@ import {
 import { COUNTER_FLUSH_MS, HEALTH_BODY } from '../core/protocol';
 import { ID_PATTERN, validateWsUpgrade } from '../core/ws-query';
 import { isSharePath, shareApp } from '../core/share/routes';
+import { hookApp, isHookPath } from '../core/hooks/routes';
+import { hookIdleMs, isHooksDisabled } from '../core/hooks/limits';
+import { DEFAULT_HOOK_STORE_LIMITS, openFileHookStore, type FileHookStore } from './hook-store';
 import { sendWebResponse, toWebRequest } from './http-bridge';
 import { RelayRoom } from './room';
 import { openFileShareStore, type FileShareStore } from './share-store';
@@ -68,6 +78,36 @@ const shareStore: FileShareStore | null = await openFileShareStore({
   );
   return null;
 });
+
+const HOOKS_DISABLED = isHooksDisabled(process.env.RELAY_HOOKS);
+const positiveNumber = (value: string | undefined, fallback: number): number => {
+  const parsed = Number(value);
+  return value !== undefined && value.trim() !== '' && Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
+const HOOK_DIR = resolve(
+  process.env.RELAY_HOOK_DIR ||
+    (process.env.RELAY_USAGE_DB ? join(dirname(process.env.RELAY_USAGE_DB), 'hooks') : join('data', 'hooks')),
+);
+
+// An event that arrives nudges the owner's live control socket. Only an existing room can have
+// one; an event never creates a room.
+const hookStore: FileHookStore | null = HOOKS_DISABLED
+  ? null
+  : await openFileHookStore({
+      dir: HOOK_DIR,
+      nudge: (serverId) => rooms.get(serverId)?.notifyHookEvent(),
+      limits: {
+        maxBytes: positiveNumber(process.env.RELAY_HOOK_MAX_MB, DEFAULT_HOOK_STORE_LIMITS.maxBytes / (1024 * 1024)) * 1024 * 1024,
+        maxEvents: positiveNumber(process.env.RELAY_HOOK_MAX_EVENTS, DEFAULT_HOOK_STORE_LIMITS.maxEvents),
+        maxMailboxes: positiveNumber(process.env.RELAY_HOOK_MAX_MAILBOXES, DEFAULT_HOOK_STORE_LIMITS.maxMailboxes),
+        idleMs: hookIdleMs(process.env.RELAY_HOOK_IDLE_DAYS),
+      },
+    }).catch((error: unknown) => {
+      console.log(
+        `[relay] webhook mailbox disabled: cannot use ${HOOK_DIR} (${error instanceof Error ? error.message : 'unknown'})`,
+      );
+      return null;
+    });
 
 // Periodic usage flush + empty-room eviction (the Node analogue of the DO's 60 s alarm).
 const flushTimer = setInterval(() => {
@@ -164,6 +204,16 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise
     await sendWebResponse(req, res, response);
     return;
   }
+  if (isHookPath(url.pathname)) {
+    // Off or unavailable reads as "no mailbox here", which OpenChamber shows as direct delivery only.
+    if (!hookStore) {
+      sendText(res, 404, HOOKS_DISABLED ? 'The webhook mailbox is turned off on this relay' : 'The webhook mailbox is not available on this relay');
+      return;
+    }
+    const response = await hookApp.fetch(toWebRequest(req), { hooks: hookStore.backend, admit: hookStore.admit });
+    await sendWebResponse(req, res, response);
+    return;
+  }
   const usageMatch = /^\/usage\/([^/]+)$/.exec(url.pathname);
   if (req.method === 'GET' && usageMatch) {
     let serverId: string;
@@ -198,7 +248,7 @@ const wss = new WebSocketServer({ noServer: true });
 
 const rejectUpgrade = (socket: import('node:stream').Duplex, status: number, message: string): void => {
   const statusText =
-    status === 400 ? 'Bad Request' : status === 401 ? 'Unauthorized' : status === 403 ? 'Forbidden' : 'Bad Request';
+    status === 400 ? 'Bad Request' : status === 401 ? 'Unauthorized' : status === 403 ? 'Forbidden' : status === 404 ? 'Not Found' : 'Bad Request';
   socket.write(
     `HTTP/1.1 ${status} ${statusText}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(message)}\r\n\r\n${message}`,
   );
@@ -208,8 +258,10 @@ const rejectUpgrade = (socket: import('node:stream').Duplex, status: number, mes
 server.on('upgrade', (req, socket, head) => {
   void (async () => {
     const url = new URL(req.url ?? '/', 'http://relay.local');
+    // Only /ws upgrades; any other path (/h with the mailbox off included) is not found, as it is
+    // for a plain request.
     if (url.pathname !== '/ws') {
-      rejectUpgrade(socket, 400, 'Not found');
+      rejectUpgrade(socket, 404, 'Not found');
       return;
     }
 
@@ -255,6 +307,11 @@ server.listen(PORT, HOST, () => {
       : '[relay] usage accounting disabled (set RELAY_USAGE_DB to enable)',
   );
   if (shareStore) console.log(`[relay] encrypted shares stored in ${SHARE_DIR}`);
+  console.log(
+    hookStore
+      ? `[relay] webhook mailbox stored in ${HOOK_DIR}`
+      : `[relay] webhook mailbox off${HOOKS_DISABLED ? ' (RELAY_HOOKS)' : ''}`,
+  );
 });
 
 // Graceful shutdown: flush usage, then exit.
@@ -262,6 +319,7 @@ const shutdown = (): void => {
   console.log('[relay] shutting down');
   clearInterval(flushTimer);
   shareStore?.close();
+  hookStore?.close();
   for (const [serverId, room] of rooms) {
     try {
       room.flushUsage((delta) => usageStore?.flush(serverId, delta));

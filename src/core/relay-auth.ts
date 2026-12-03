@@ -12,7 +12,7 @@
 
 export type PublicKeyJwk = { kty: 'EC'; crv: 'P-256'; x: string; y: string };
 
-const SIGNATURE_WINDOW_MS = 5 * 60 * 1000;
+export const SIGNATURE_WINDOW_MS = 5 * 60 * 1000;
 
 const base64UrlToBytes = (value: string): ArrayBuffer => {
   const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
@@ -66,6 +66,16 @@ export const buildSharePayload = (
   bodySha256: string,
   meta: string,
 ): string => `${ts}.share.${serverId}.${method}.${path}.${bodySha256}.${meta}`;
+
+// Signature payload for host calls to the webhook mailbox (`/h/sync`, `/h/collect`, `/h/ack`).
+// Its own label keeps a signed share call from being replayed here, and the reverse.
+export const buildHookPayload = (
+  ts: number,
+  serverId: string,
+  method: string,
+  path: string,
+  bodySha256: string,
+): string => `${ts}.hook.${serverId}.${method}.${path}.${bodySha256}`;
 
 export const verifySignature = async (
   jwk: PublicKeyJwk,

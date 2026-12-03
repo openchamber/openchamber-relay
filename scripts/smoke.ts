@@ -17,6 +17,10 @@
 //
 // Then an encrypted share round trip: signed create, viewer, status, wrong PIN, open (with the
 // `share-state` nudge on host-control), answer, batched states, close.
+//
+// Then the webhook mailbox: signed sync, an outside service's event while the host has no control
+// socket, the `hook-event` nudge on a live one, collect, decrypt with the host's key, ack, and the
+// refusals (unknown hook, unsigned call, oversized body).
 
 import {
   DOCUMENT,
@@ -27,6 +31,7 @@ import {
   sealAnswer,
   unseal,
 } from './share-helpers';
+import { HOOK, deliverEvent, makeHookHost } from './hook-helpers';
 
 const BASE = process.env.RELAY_URL ?? 'ws://127.0.0.1:8788';
 const HTTP_BASE = BASE.replace(/^ws/, 'http');
@@ -317,6 +322,51 @@ const runShareScenario = async () => {
   control.close(1000, 'done');
 };
 
+const runHookScenario = async () => {
+  console.log(`Webhook mailbox against ${HTTP_BASE}`);
+  const fetcher = (request: Request) => fetch(request, { redirect: 'error' });
+  const host = await makeHookHost(HTTP_BASE, fetcher);
+  const deliver = (body: BodyInit, headers: Record<string, string> = {}) =>
+    deliverEvent(fetcher, HTTP_BASE, host.serverId, HOOK, body, headers);
+
+  console.log('1. sync (signed)');
+  const unsigned = await fetch(`${HTTP_BASE}/h/sync`, { method: 'POST', body: '{}' });
+  assert(unsigned.status === 401, 'unsigned sync refused');
+  assert((await deliver('{}')).status === 404, 'event for an unregistered hook refused');
+  const synced = await host.sync([{ id: HOOK, accepting: true }]);
+  assert(synced.status === 200 && JSON.stringify(synced.body) === '{"pending":{},"dropped":{}}', 'sync registers the hook');
+
+  console.log('2. offline delivery');
+  const payload = JSON.stringify({ action: 'opened', number: 7 });
+  assert((await deliver(payload, { 'x-github-event': 'pull_request', 'x-hub-signature-256': 'sha256=feed' })).status === 202, 'event accepted while the host is away');
+  const tooLarge = await deliver(new Uint8Array(1024 * 1024 + 1));
+  assert(tooLarge.status === 413, 'oversized event refused');
+  const pending = await host.sync([{ id: HOOK, accepting: true }]);
+  assert(pending.body.pending[HOOK] === 1, 'sync reports one waiting event');
+
+  console.log('3. live nudge');
+  const control = new Socket(await hostWsUrl({ privateKey: host.signingKey, publicJwk: host.publicJwk, serverId: host.serverId }, 'host-control', true));
+  await control.open();
+  const first = await control.nextFrame();
+  assert(first.kind === 'text' && JSON.parse(first.data).type === 'sync', 'hook host control connected');
+  assert((await deliver('{"second":true}')).status === 202, 'second event accepted');
+  const nudge = await control.nextFrame();
+  assert(nudge.kind === 'text' && JSON.parse(nudge.data).type === 'hook-event', 'host-control nudged on a new event');
+
+  console.log('4. collect, open, ack');
+  const events = await host.collect({ [HOOK]: 10 });
+  assert(events.length === 2, 'both events collected, oldest first');
+  const opened = await host.open(events[0]);
+  assert(opened.body === payload && opened.headers['x-github-event'] === 'pull_request' && opened.headers['x-hub-signature-256'] === 'sha256=feed', 'event decrypts with the host key, signature header kept');
+  assert(opened.headers.host === undefined, 'connection headers are not carried');
+  assert(await host.ack(events.map((event) => event.id)) === 2, 'events acknowledged');
+  assert((await host.collect({ [HOOK]: 10 })).length === 0, 'mailbox empty after ack');
+  assert((await host.sync([])).status === 200, 'host unregisters its hooks');
+  assert((await deliver('{}')).status === 404, 'unregistered hook refuses events again');
+
+  control.close(1000, 'done');
+};
+
 const main = async () => {
   for (const hostMetadata of [false, true]) {
     for (const clientMetadata of [false, true]) {
@@ -324,6 +374,7 @@ const main = async () => {
     }
   }
   await runShareScenario();
+  await runHookScenario();
   console.log('\nAll smoke assertions passed.');
   process.exit(0);
 };

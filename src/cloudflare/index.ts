@@ -3,7 +3,7 @@
 // hands the raw request to the per-serverId Durable Object. Frame contents are never parsed
 // or logged here.
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import {
   buildUsagePayload,
@@ -15,10 +15,13 @@ import {
 import { HEALTH_BODY } from '../core/protocol';
 import { ID_PATTERN, validateWsUpgrade } from '../core/ws-query';
 import { shareApp } from '../core/share/routes';
+import { hookApp } from '../core/hooks/routes';
+import { isHooksDisabled } from '../core/hooks/limits';
 import { RelayDurableObject } from './relay-do';
 import { ShareDurableObject, cloudflareShareBackend } from './share-do';
+import { HookMailboxDurableObject, cloudflareHookBackend } from './hook-mailbox-do';
 
-export { RelayDurableObject, ShareDurableObject };
+export { RelayDurableObject, ShareDurableObject, HookMailboxDurableObject };
 
 type Env = {
   RELAY: DurableObjectNamespace;
@@ -27,6 +30,10 @@ type Env = {
   SHARES: R2Bucket;
   // Optional public origin for share links; without it links use the origin the host called.
   SHARE_ORIGIN?: string;
+  // Webhook mailbox (/h): one Durable Object per host holding its hooks and the events waiting for
+  // it, encrypted to the host's key. `RELAY_HOOKS = "off"` in vars turns it off.
+  HOOKS: DurableObjectNamespace;
+  RELAY_HOOKS?: string;
   // Optional: bind a D1 database (+ apply migrations/) to enable per-server usage
   // accounting and the /usage endpoint. The relay runs fully without it.
   DB?: D1Database;
@@ -113,5 +120,14 @@ const handleShare = (c: { req: { raw: Request }; env: Env }) =>
   shareApp.fetch(c.req.raw, { shares: cloudflareShareBackend(c.env), SHARE_ORIGIN: c.env.SHARE_ORIGIN });
 app.all('/p', handleShare);
 app.all('/p/*', handleShare);
+
+// Webhook mailbox: events outside services send to a host's workflows (src/core/hooks). Turned
+// off, every /h path answers 404, which OpenChamber reads as "this relay has no mailbox".
+const handleHooks = (c: Context<{ Bindings: Env }>) =>
+  isHooksDisabled(c.env.RELAY_HOOKS)
+    ? c.text('The webhook mailbox is turned off on this relay', 404)
+    : hookApp.fetch(c.req.raw, { hooks: cloudflareHookBackend(c.env) });
+app.all('/h', handleHooks);
+app.all('/h/*', handleHooks);
 
 export default app;

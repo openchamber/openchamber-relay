@@ -341,6 +341,11 @@ export class RelayRoom {
     this.notifyControl({ type: 'share-state', shareId });
   }
 
+  // An event for one of the host's webhooks is waiting on the relay.
+  notifyHookEvent(): void {
+    this.notifyControl({ type: 'hook-event' });
+  }
+
   private notifyControl(message: { type: string; connectionId?: string; shareId?: string }): void {
     if (!this.control) return;
     try {

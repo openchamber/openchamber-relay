@@ -18,6 +18,15 @@ services:
       - RELAY_USAGE_DB=/data/usage.sqlite
       # Encrypted shares (ciphertext only) live on the same volume.
       - RELAY_SHARE_DIR=/data/shares
+      # Webhook mailbox: events for a sleeping machine, encrypted to its key, kept at most 48 hours.
+      - RELAY_HOOK_DIR=/data/hooks
+      # Optional: turn the webhook mailbox off (OpenChamber then takes events only directly).
+      # - RELAY_HOOKS=off
+      # Optional: relay-wide mailbox limits and how long an idle registration stays.
+      # - RELAY_HOOK_MAX_MB=1024
+      # - RELAY_HOOK_MAX_EVENTS=20000
+      # - RELAY_HOOK_MAX_MAILBOXES=10000
+      # - RELAY_HOOK_IDLE_DAYS=30
       # Optional: a different public origin for share links (default: the relay's own).
       # - SHARE_ORIGIN=https://share.example.com
     volumes:

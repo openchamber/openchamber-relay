@@ -2,7 +2,12 @@
 
 Run your own [OpenChamber](https://openchamber.dev) private relay — on Cloudflare, in Docker, or as a plain Node process. Your desktops, servers, and phones connect to *your* relay instead of the shared one; the traffic never touches OpenChamber-hosted infrastructure.
 
-The relay is a thin, **stateless broker**: your OpenChamber instance dials outbound to it, your clients dial outbound to it, and it forwards the (already end-to-end-encrypted) frames between them. It **cannot read your traffic** — encryption happens between your instance and your client, not at the relay. It stores no secrets and requires none.
+The relay is a thin broker: your OpenChamber instance dials outbound to it, your clients dial outbound to it, and it forwards the (already end-to-end-encrypted) frames between them. It **cannot read your traffic**: encryption happens between your instance and your client, not at the relay. It stores no secrets and requires none.
+
+Forwarding keeps nothing. Two optional features do keep data on the relay for a while, and both keep only ciphertext the relay has no key for:
+
+- [Encrypted shares](#encrypted-shares): a page sent by link and PIN, at most 7 days plus a week of "answered" record.
+- The [webhook mailbox](#webhook-mailbox): events GitHub, Linear or another service sends to a sleeping machine's workflows, encrypted to that machine's key, at most 48 hours. `RELAY_HOOKS=off` turns it off.
 
 ## Why self-host
 
@@ -72,7 +77,7 @@ RELAY_DOMAIN=relay.example.com docker compose up -d
 
 Your endpoint: `wss://relay.example.com/ws`. Health: `https://relay.example.com/health`.
 
-**Mount a volume at `/data`** (the compose file already does): [encrypted shares](#encrypted-shares) are stored in `/data/shares`, and without a volume they are lost when the container is replaced.
+**Mount a volume at `/data`** (the compose file already does): [encrypted shares](#encrypted-shares) are stored in `/data/shares` and the [webhook mailbox](#webhook-mailbox) in `/data/hooks`, and without a volume they are lost when the container is replaced.
 
 **Optional usage accounting (SQLite):** set `RELAY_USAGE_DB=/data/usage.sqlite`; it goes on the same volume.
 
@@ -88,7 +93,7 @@ npm install
 npm start                    # listens on 0.0.0.0:8788
 ```
 
-Environment: `PORT` (default 8788), `HOST` (default 0.0.0.0), `RELAY_USAGE_DB` (path to a SQLite file; enables usage accounting), `RELAY_SHARE_DIR` (where [encrypted shares](#encrypted-shares) are stored; default `shares/` next to `RELAY_USAGE_DB`, else `./data/shares`), `SHARE_ORIGIN` (optional public origin for share links). Put a TLS-terminating reverse proxy (Caddy, nginx, Traefik) in front and forward `/ws`, `/health`, `/usage/*` and `/p` with everything under it — WebSocket upgrade support required.
+Environment: `PORT` (default 8788), `HOST` (default 0.0.0.0), `RELAY_USAGE_DB` (path to a SQLite file; enables usage accounting), `RELAY_SHARE_DIR` (where [encrypted shares](#encrypted-shares) are stored; default `shares/` next to `RELAY_USAGE_DB`, else `./data/shares`), `SHARE_ORIGIN` (optional public origin for share links), `RELAY_HOOK_DIR` (where the [webhook mailbox](#webhook-mailbox) keeps waiting events; default `hooks/` next to `RELAY_USAGE_DB`, else `./data/hooks`), `RELAY_HOOKS` (`off` turns the mailbox off), `RELAY_HOOK_MAX_MB`, `RELAY_HOOK_MAX_EVENTS`, `RELAY_HOOK_MAX_MAILBOXES`, `RELAY_HOOK_IDLE_DAYS` ([mailbox limits](#webhook-mailbox)). Put a TLS-terminating reverse proxy (Caddy, nginx, Traefik) in front and forward `/ws`, `/health`, `/usage/*`, and `/p` and `/h` with everything under them — WebSocket upgrade support required.
 
 ## Point OpenChamber at your relay
 
@@ -138,11 +143,42 @@ Serve the relay at the root of its host: under a path prefix (`https://example.c
 
 When a share is opened or answered, the relay sends `{ "type": "share-state", "shareId" }` on the host's control socket so OpenChamber picks it up right away; without one it finds out on its next poll.
 
+## Webhook mailbox
+
+OpenChamber workflows can start on a webhook: GitHub, Sentry, Linear or any service posts an event, and a workflow runs on your machine. The machine may be asleep or offline when the event comes, so the relay holds it until the machine is back. With a self-hosted relay the events never leave your infrastructure. All adapters support it out of the box.
+
+**What the relay keeps, and for whom.** When OpenChamber turns on a workflow with a webhook, it registers the webhook on its relay and gives the service an address there: `https://relay.example.com/h/<serverId>/<hookId>`. The hook id is random and unguessable. When an event arrives, the relay:
+
+1. refuses it unless the machine registered that hook and has the workflow on (404, or 503 while it is paused), caps it at 1 MiB (413) and at 60 events a minute per hook, 100 waiting per hook and 1,000 events or 64 MiB waiting per machine (429);
+2. encrypts the body and the sender's headers to the machine's public key (ephemeral ECDH P-256, HKDF-SHA-256, AES-256-GCM, bound to the machine, the hook and the event). Only the machine's private key, which never leaves it, can decrypt it. Connection and proxy headers (`x-forwarded-*`, `forwarded`, `via`, `cf-*`, `cookie`, `host`, `trailer`, ...) and any header the `Connection` header names are dropped first;
+3. stores only that ciphertext and answers 202.
+
+The body exists in the clear only in the relay's memory while the request is handled, after TLS ends at your proxy or at Cloudflare. It is never written unencrypted and never logged. Request URLs, the hook id included, can still appear in request logs: Cloudflare's request and invocation logs, or your reverse proxy's access log. Bodies and headers never do. The relay cannot check the service's signature, since it has no secret; the machine checks it after it decrypts the event.
+
+What stays readable on the relay: the hook ids a machine registered, whether each one is on, the machine's public encryption key, and for each waiting event its hook, arrival time and size, plus per-minute rate counters. The machine collects waiting events as soon as it is back (the relay nudges a connected machine at once with `{ "type": "hook-event" }` on its control socket; otherwise it checks every minute) and acknowledges them, and the relay deletes them. An event not collected within **48 hours** is deleted, and the machine is told how many were dropped. A running OpenChamber syncs every minute; a machine that has not synced for **30 days** (`RELAY_HOOK_IDLE_DAYS`) loses its registration and anything still waiting, and registers again, under the same addresses, when it comes back. When a machine unregisters all its webhooks, a small record (its key and the time of its last sync) stays a few minutes, so a captured older sync cannot be replayed to register them again; then nothing about it is kept.
+
+**Limits on Node and Docker.** Any OpenChamber key can open a mailbox, so the relay caps what all of them hold together: 1,024 MB on disk (`RELAY_HOOK_MAX_MB`), 20,000 waiting events (`RELAY_HOOK_MAX_EVENTS`) and 10,000 machines (`RELAY_HOOK_MAX_MAILBOXES`). Past them new events and new machines get 503 (`relay-full`) until room frees. Memory is bounded as well: a delivery is admitted before its body is read, with at most 32 MiB of bodies in flight across the relay and 8 deliveries waiting per machine (503 `busy` with `Retry-After` past that); the machine's own sync, collect and acknowledge calls are never held back by deliveries. With the disk full, acknowledging and expiring still delete events. On Cloudflare each mailbox is its own Durable Object and these limits are Cloudflare's.
+
+Where the mailbox lives:
+
+| | Storage |
+|---|---|
+| Cloudflare | One Durable Object per machine (`HookMailboxDurableObject`), created by the `v3` migration in `wrangler.jsonc` on `wrangler deploy`. Its alarm deletes events past 48 hours |
+| Docker | Files in `/data/hooks`. Mount a volume at `/data` |
+| Node | Files in `RELAY_HOOK_DIR` (default `./data/hooks`): one directory per machine, a `meta.json` index and one file per waiting event, written atomically. A sweep every 15 minutes deletes events past 48 hours (they are never handed out after 48 hours, even before the sweep) |
+
+**Turning it off.** If you don't want the relay to hold any events, set `RELAY_HOOKS=off`: an environment variable on Docker and Node, `"vars": { "RELAY_HOOKS": "off" }` in `wrangler.jsonc` on Cloudflare. Every `/h` path then answers 404, and OpenChamber tells its users that events can only be sent straight to their machine. Events already waiting are not deleted by the switch: on Node and Docker delete the hooks directory; on Cloudflare they expire within 48 hours.
+
+The routes, all under `/h`:
+
+- `POST /h/:serverId/:hookId`: an event from an outside service. No auth; the hook id is the address.
+- `POST /h/sync`, `POST /h/collect`, `POST /h/ack`: for the machine that owns the mailbox, signed with the same identity key it uses for `/ws`. Sync sends the full set of hooks and the current encryption key (events of hooks it no longer lists, or sealed to an older key, are deleted) and answers how many events wait and how many expired; a sync signed no later than the last one taken answers 409 (`stale-sync`). Collect hands out the oldest waiting events, at most 100 or 8 MiB per call; ack deletes them.
+
 ## How it works (short version)
 
 - One relay "room" per host instance, keyed by a self-certifying `serverId` (the hash of the host's public key). Hosts authenticate with a signed handshake; no accounts, no stored secrets. On Cloudflare a room is a Durable Object; on Node it's an in-memory object in a single long-lived process.
 - Frames are forwarded verbatim and never parsed or logged. Confidentiality and integrity are provided end-to-end by the OpenChamber client and host, not by the relay.
-- The protocol core (`src/core/`) — handshake validation, auth, accounting, the share routes, state machine and viewer — is shared; `src/cloudflare/` and `src/node/` are thin adapters over it.
+- The protocol core (`src/core/`) — handshake validation, auth, accounting, the share routes, state machine and viewer, the webhook mailbox and its encryption — is shared; `src/cloudflare/` and `src/node/` are thin adapters over it.
 
 **Scaling note (Node adapter):** one process holds all rooms in memory. That comfortably covers a team — the relay only forwards frames. Running multiple instances would require routing by `serverId` (sticky hashing); if you need that, open an issue.
 
@@ -152,13 +188,14 @@ When a share is opened or answered, the relay sends `{ "type": "share-state", "s
 npm run dev        # Cloudflare adapter via wrangler dev (http://127.0.0.1:8788)
 npm run dev:node   # Node adapter with reload
 npm run check      # typecheck both adapters
-npm test           # unit, regression and share tests (Bun and Node)
+npm test           # unit, regression, share and webhook mailbox tests (Bun and Node)
 npm run smoke      # conformance suite — run against either adapter:
                    #   RELAY_URL=ws://127.0.0.1:8788 npm run smoke
 ```
 
 The smoke suite checks hosts and clients with and without app metadata,
-including mixed old/new connections, and an encrypted share round trip. CI runs it against the Node server,
+including mixed old/new connections, an encrypted share round trip and a webhook
+mailbox round trip (offline delivery, nudge, collect, decrypt, ack). CI runs it against the Node server,
 `wrangler dev`, and the Docker image on pull requests. Pushes to `main` and
 `v*` tags run the same reusable CI workflow before publishing. Docker images
 are published only after every check passes for that same commit. A weekly
