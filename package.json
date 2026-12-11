@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "hono": "^4.7.5",
-    "ws": "^8.21.1",
+    "ws": "^8.23.2",
     "zod": "^3.24.2"
   },
   "devDependencies": {
@@ -27,5 +27,8 @@
     "tsx": "^4.23.1",
     "typescript": "^5.8.2",
     "wrangler": "^4.4.0"
+  },
+  "overrides": {
+    "ws": "^8.23.2"
   }
 }
