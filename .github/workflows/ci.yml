@@ -17,6 +17,8 @@ jobs:
       - name: Typecheck (both adapters)
         run: npm run check
       - uses: oven-sh/setup-bun@v2
+      - name: Check Bun lockfile
+        run: bun install --frozen-lockfile --lockfile-only --ignore-scripts
       - name: Unit tests
         run: npm test
 

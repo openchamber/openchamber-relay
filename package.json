@@ -15,18 +15,18 @@
     "test": "bun test scripts/usage-accumulator.test.ts && node --import tsx --test scripts/relay-regressions.test.ts scripts/share.test.ts scripts/hooks.test.ts"
   },
   "dependencies": {
-    "hono": "^4.7.5",
+    "hono": "^4.13.28",
+    "tsx": "^4.23.1",
     "ws": "^8.23.4",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260706.1",
     "@types/bun": "^1.3.14",
     "@types/node": "^26.1.1",
     "@types/ws": "^8.18.1",
-    "tsx": "^4.23.1",
     "typescript": "^5.8.2",
-    "wrangler": "^4.4.0"
+    "wrangler": "^4.177.0"
   },
   "overrides": {
     "ws": "^8.23.4"

@@ -27,7 +27,7 @@ Both adapters implement the exact same wire protocol and pass the same conforman
 
 ### Option A: Cloudflare Workers
 
-You need a free [Cloudflare account](https://dash.cloudflare.com/sign-up) and [Node](https://nodejs.org) (or Bun).
+You need a free [Cloudflare account](https://dash.cloudflare.com/sign-up) and [Node.js](https://nodejs.org) 22.19 or later to run Wrangler.
 
 ```sh
 git clone https://github.com/openchamber/openchamber-relay.git && cd openchamber-relay

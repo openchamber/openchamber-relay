@@ -45,7 +45,7 @@ const STYLE = `
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #120f0e; --fg: #dbd7cc; --muted-fg: #9a978d; --surface: #1b1918; --surface-2: #242221;
+    --bg: #0b0b0b; --fg: #dbd7cc; --muted-fg: #9a978d; --surface: #1b1918; --surface-2: #242221;
     --border: #242323bf; --border-hover: #504e4c; --primary: #da7c47; --focus: #da7c4755; --error: #da5b4a;
     --inset: color-mix(in srgb, var(--fg) 4.5%, transparent);
   }
