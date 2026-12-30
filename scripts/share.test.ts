@@ -25,6 +25,7 @@ import {
   jsonBody,
   makeHost,
   metaHeader,
+  seal,
   sealAnswer,
   unseal,
   type Fetcher,
@@ -186,6 +187,35 @@ for (const [name, makeHarness] of adapters) {
       const host = () => makeHost('https://relay.example.test', harness.fetch);
       return { harness, browser, host };
     };
+
+    for (const access of ['pin', 'public']) test(`${access} walkthrough keeps its URL and retires old versions`, async t => {
+      const { harness, browser, host: newHost } = await setup(t);
+      const host = await newHost();
+      const keys = await deriveKeys(crypto.getRandomValues(new Uint8Array(32)), access === 'pin' ? '482913' : 'openchamber-public-walkthrough-v1');
+      const authHash = Buffer.from(await crypto.subtle.digest('SHA-256', keys.authBytes)).toString('base64url');
+      const meta = metaHeader({ kind: 'walkthrough', wantsAnswer: false, expiresAt: Date.now() + 3600000, access, authHash });
+      const aad = 'openchamber-share-v1 document';
+      const doc = async (title: string) => (await seal(keys.key, { title }, aad)).buffer;
+      const created = await host.call('POST', '/w', await doc('First'), meta);
+      assert.equal(created.status, 201);
+      const { id, url } = await created.json() as { id: string; url: string };
+      assert.equal(url, `https://share.example.test/w/${id}`);
+      assert.equal((await browser(`/w/${id}`)).status, 200);
+      assert.equal((await (await browser(`/p/${id}/status`)).json() as { access: string }).access, access);
+      const open = () => browser(`/p/${id}/open`, { auth: keys.auth });
+      const read = async () => unseal(keys.key, new Uint8Array(await (await open()).arrayBuffer()), aad);
+      assert.deepEqual(await read(), { title: 'First' });
+      assert.equal((await (await newHost()).call('POST', `/w/${id}`, await doc('Other'))).status, 403);
+      for (const title of ['Second', 'Third']) {
+        assert.equal((await host.call('POST', `/w/${id}`, await doc(title))).status, 200);
+        assert.deepEqual(await read(), { title });
+        assert.equal(await harness.blobCount(), 1);
+      }
+      assert.equal((await host.call('POST', `/p/${id}/close`, jsonBody({}))).status, 200);
+      assert.equal((await open()).status, 409);
+      assert.equal((await host.call('POST', `/w/${id}`, await doc('Late'))).status, 409);
+      assert.equal(await harness.blobCount(), 0);
+    });
 
     test('a share opens with the right PIN, takes one answer, and the host collects it', async (t) => {
       const { harness, browser, host: newHost } = await setup(t);

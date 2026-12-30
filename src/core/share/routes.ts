@@ -9,7 +9,7 @@
 //
 // Storage is the adapter's: a `ShareBackend` keeps the page blob and runs the state machine
 // (state.ts) one operation at a time per share. Each adapter calls `shareApp.fetch(request,
-// { shares, SHARE_ORIGIN })` for paths under /p.
+// { shares, SHARE_ORIGIN })` for paths under /p and /w.
 
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
@@ -186,7 +186,7 @@ export const VIEWER_SECURITY_HEADERS = {
 export const shareApp = new Hono<{ Bindings: ShareBindings }>();
 
 // Host: create a share. Body is the encrypted document; metadata travels in a signed header.
-shareApp.post('/p', async (c) => {
+const createShare = async (c: ShareContext, walkthrough: boolean) => {
   const body = await readLimited(c.req.raw, MAX_SHARE_BYTES);
   if (!body) return c.text('Share too large', 413);
   if (body.byteLength === 0) return c.text('Empty share', 400);
@@ -195,7 +195,10 @@ shareApp.post('/p', async (c) => {
   if (host instanceof Response) return host;
 
   const metaText = decodeBase64UrlText(c.req.header(HEADER_META) ?? '');
-  const meta = metaSchema.safeParse(metaText ? readJson(new TextEncoder().encode(metaText).buffer) : null);
+  const schema = walkthrough ? metaSchema.extend({
+    kind: z.literal('walkthrough'), wantsAnswer: z.literal(false), access: z.enum(['public', 'pin']),
+  }) : metaSchema;
+  const meta = schema.safeParse(metaText ? readJson(new TextEncoder().encode(metaText).buffer) : null);
   if (!meta.success) return c.text('Invalid share metadata', 400);
   const now = Date.now();
   if (meta.data.expiresAt < now + MIN_SHARE_LIFETIME_MS || meta.data.expiresAt > now + MAX_SHARE_LIFETIME_MS) {
@@ -213,7 +216,28 @@ shareApp.post('/p', async (c) => {
     return c.text('Could not create share', 503);
   }
   const origin = (c.env.SHARE_ORIGIN || new URL(c.req.url).origin).replace(/\/+$/, '');
-  return c.json({ id, url: `${origin}/p/${id}`, expiresAt: meta.data.expiresAt }, 201);
+  return c.json({ id, url: `${origin}/${walkthrough ? 'w' : 'p'}/${id}`, expiresAt: meta.data.expiresAt }, 201);
+};
+
+shareApp.post('/p', c => createShare(c, false));
+shareApp.post('/w', c => createShare(c, true));
+shareApp.post('/w/:id', async (c) => {
+  const id = c.req.param('id');
+  if (!SHARE_ID_PATTERN.test(id)) return c.text('Invalid id', 400);
+  const body = await readLimited(c.req.raw, MAX_SHARE_BYTES);
+  if (!body) return c.text('Share too large', 413);
+  if (!body.byteLength) return c.text('Empty share', 400);
+  const host = await verifyHost(c, body);
+  if (host instanceof Response) return host;
+  const { shares } = c.env;
+  const owner = await shares.op(id, '/host/state', host);
+  if (owner.status !== 200) return replyJson(owner);
+  const blob = `${id}.${newShareId()}`;
+  await shares.putBlob(blob, body);
+  const updated = await shares.op(id, '/host/update', { ...host, blob, timestamp: Number(c.req.header(HEADER_TS)) });
+  // Only a definitive refusal guarantees the new version is not in use.
+  if (updated.status >= 400 && updated.status < 500) await shares.deleteBlob(blob).catch(() => {});
+  return replyJson(updated);
 });
 
 // Host: state of several shares in one call, so polling costs one request.
@@ -246,7 +270,7 @@ shareApp.post('/p/:id/close', async (c) => {
 });
 
 // Browser: the viewer. It reads the key from the fragment, which never reaches this server.
-shareApp.get('/p/:id', () => new Response(VIEWER_HTML, {
+shareApp.on('GET', ['/p/:id', '/w/:id'], () => new Response(VIEWER_HTML, {
   headers: { 'content-type': 'text/html; charset=utf-8', ...VIEWER_SECURITY_HEADERS },
 }));
 
@@ -265,13 +289,18 @@ shareApp.post('/p/:id/open', async (c) => {
   if (!body) return c.json({ error: 'invalid' }, 413);
   const parsed = authSchema.safeParse(readJson(body));
   if (!parsed.success) return c.json({ error: 'invalid' }, 400);
-  const opened = await c.env.shares.op(id, '/open', parsed.data);
-  if (opened.status < 200 || opened.status >= 300) return replyJson(opened);
-  const blob = await c.env.shares.getBlob(id);
-  if (!blob) return c.json({ status: 'expired' }, 410);
-  return new Response(blob, {
-    headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' },
-  });
+  // Reauthorize once if a concurrent update retired the selected version.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const opened = await c.env.shares.op(id, '/open', parsed.data);
+    if (opened.status !== 200) return replyJson(opened);
+    const version = opened.body as { blob?: string; access?: string };
+    const blob = await c.env.shares.getBlob(version.blob ?? id);
+    if (blob) return new Response(blob, {
+      headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store' },
+    });
+    if (!version.access) return c.json({ status: 'expired' }, 410);
+  }
+  return c.json({ error: 'unavailable' }, 503);
 });
 
 // Browser: encrypted answer in. One per share.
@@ -287,4 +316,4 @@ shareApp.post('/p/:id/answer', async (c) => {
 });
 
 // Paths this module serves; adapters route only these here.
-export const isSharePath = (pathname: string): boolean => pathname === '/p' || pathname.startsWith('/p/');
+export const isSharePath = (pathname: string): boolean => /^\/[pw](?:\/|$)/.test(pathname);

@@ -378,6 +378,12 @@ const SCRIPT = String.raw`
 
   function lockDown(html) {
     var parsed = new DOMParser().parseFromString(html, 'text/html');
+    // A srcdoc inherits its parent's base URL. Keep local jumps in this frame.
+    if (shareInfo && shareInfo.kind === 'walkthrough') {
+      parsed.querySelectorAll('a[href^="#"]').forEach(function (link) {
+        link.setAttribute('href', 'about:srcdoc' + link.getAttribute('href'));
+      });
+    }
     var meta = parsed.createElement('meta');
     meta.httpEquiv = 'Content-Security-Policy';
     meta.content = DOC_CSP;
@@ -505,6 +511,14 @@ const SCRIPT = String.raw`
       var response = await fetch('/p/' + encodeURIComponent(shareId) + '/status', { cache: 'no-store' });
       var info = await response.json().catch(function () { return { status: 'missing' }; });
       shareInfo = info;
+      if (info.status === 'open' && info.kind === 'walkthrough' && info.access === 'public') {
+        var keys = await deriveKeys(linkKey, 'openchamber-public-walkthrough-v1');
+        var result = await post('/open', { auth: keys.auth });
+        if (!result.ok) return showStatus(await result.json());
+        var page = await openBlob(keys.key, await result.arrayBuffer(), DOC_AAD);
+        opened = keys;
+        return showDocument(page);
+      }
       if (info.status === 'open') return showPin(info);
       showStatus(info);
     } catch (error) {

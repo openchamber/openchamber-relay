@@ -134,14 +134,17 @@ Where shares live:
 
 **Share links** use the relay's own origin by default: `https://relay.example.com/p/<id>#<key>`. To hand out links on another hostname that reaches the same relay, set `SHARE_ORIGIN=https://share.example.com` (a `vars` entry in `wrangler.jsonc`, an environment variable on Docker/Node). Behind a reverse proxy the Node adapter builds links from `X-Forwarded-Proto` and `X-Forwarded-Host`; if your proxy rewrites the host, set `SHARE_ORIGIN`.
 
-The routes, all under `/p`:
+Forward both `/p` and `/w` to the relay:
+
+- `POST /w` creates a read-only walkthrough. `GET /w/:id` serves the viewer. Anyone with the full public link can read it. Private links also require a six-digit PIN.
+- Signed `POST /w/:id` replaces the encrypted document while keeping the URL, access mode and expiry. Walkthroughs use the same status, open and close routes as pages.
 
 - `POST /p`, `POST /p/states`, `POST /p/:id/close` — for the host that created the share, signed with the same identity key it uses for `/ws`.
 - `GET /p/:id` (the viewer page), `GET /p/:id/status`, `POST /p/:id/open`, `POST /p/:id/answer` — for the browser, gated by the PIN.
 
 Serve the relay at the root of its host: under a path prefix (`https://example.com/relay/ws`) share links break.
 
-When a share is opened or answered, the relay sends `{ "type": "share-state", "shareId" }` on the host's control socket so OpenChamber picks it up right away; without one it finds out on its next poll.
+When a `/p` share is opened or answered, the relay sends `{ "type": "share-state", "shareId" }` on the host's control socket so OpenChamber picks it up right away; without one it finds out on its next poll.
 
 ## Webhook mailbox
 

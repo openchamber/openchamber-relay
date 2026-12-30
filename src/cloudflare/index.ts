@@ -120,6 +120,8 @@ const handleShare = (c: { req: { raw: Request }; env: Env }) =>
   shareApp.fetch(c.req.raw, { shares: cloudflareShareBackend(c.env), SHARE_ORIGIN: c.env.SHARE_ORIGIN });
 app.all('/p', handleShare);
 app.all('/p/*', handleShare);
+app.all('/w', handleShare);
+app.all('/w/*', handleShare);
 
 // Webhook mailbox: events outside services send to a host's workflows (src/core/hooks). Turned
 // off, every /h path answers 404, which OpenChamber reads as "this relay has no mailbox".

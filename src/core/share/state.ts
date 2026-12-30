@@ -14,6 +14,9 @@ import { base64UrlFromBytes } from '../relay-auth';
 export type ShareStatus = 'open' | 'locked' | 'answered' | 'expired' | 'cancelled';
 
 export type ShareRecord = {
+  access?: 'pin' | 'public';
+  blob?: string;
+  updatedAt?: number;
   v: 1;
   id: string;
   serverId: string;
@@ -35,6 +38,7 @@ export type ShareRecord = {
 };
 
 export type CreateShareInput = {
+  access?: 'pin' | 'public';
   id: string;
   serverId: string;
   kind: ShareKind;
@@ -45,7 +49,7 @@ export type CreateShareInput = {
 
 // The operations a share route asks of the store. On Cloudflare they are the Durable Object's
 // internal paths.
-export const SHARE_OPS = ['/create', '/status', '/open', '/answer', '/host/state', '/host/close'] as const;
+export const SHARE_OPS = ['/create', '/status', '/open', '/answer', '/host/state', '/host/update', '/host/close'] as const;
 export type ShareOp = (typeof SHARE_OPS)[number];
 
 export type ShareOpReply = { status: number; body: unknown };
@@ -57,7 +61,7 @@ export type ShareOpOutcome = ShareOpReply & {
   wakeAt?: number;
   // Tell the owner's live host-control socket that this share changed.
   nudge?: boolean;
-  // Delete the page blob, after `write` is durable.
+  // Delete the previous record's blob after `write` is durable.
   deleteBlob?: boolean;
 };
 
@@ -98,6 +102,7 @@ export const shareStatus = (record: ShareRecord, now: number): ShareStatus => {
 
 // What anyone holding the link may learn before the PIN: nothing the page contains.
 export const publicView = (record: ShareRecord, now: number) => ({
+  access: record.access,
   status: shareStatus(record, now),
   kind: record.kind,
   wantsAnswer: record.wantsAnswer,
@@ -132,6 +137,7 @@ const create = (existing: ShareRecord | undefined, input: CreateShareInput | nul
     id: input.id,
     serverId: input.serverId,
     kind: input.kind,
+    access: input.access,
     wantsAnswer: input.wantsAnswer,
     createdAt: now,
     expiresAt: input.expiresAt,
@@ -155,6 +161,7 @@ const checkAuth = (record: ShareRecord, hash: string | null, now: number): Share
     return reply(status === 'expired' ? 410 : status === 'locked' ? 423 : 409, publicView(record, now));
   }
   if (hash && sameString(hash, record.authHash)) return null;
+  if (record.access === 'public') return reply(403, { error: 'invalid-link' });
   const next = { ...record, pinFailures: record.pinFailures + 1 };
   if (next.pinFailures >= MAX_PIN_FAILURES) next.locked = true;
   return reply(next.locked ? 423 : 403, { ...publicView(next, now), error: 'wrong-pin' }, { write: next });
@@ -164,7 +171,7 @@ const open = (record: ShareRecord, authHash: string | null, now: number): ShareO
   const refused = checkAuth(record, authHash, now);
   if (refused) return refused;
   const next = { ...record, pinFailures: 0, opens: [...record.opens, now].slice(-MAX_RECORDED_OPENS) };
-  return reply(200, { ok: true, ...publicView(next, now) }, { write: next, nudge: true });
+  return reply(200, { ok: true, blob: next.blob, ...publicView(next, now) }, { write: next, nudge: !next.access });
 };
 
 const answer = (record: ShareRecord, body: Record<string, unknown> | null, authHash: string | null, now: number): ShareOpOutcome => {
@@ -217,6 +224,17 @@ export const applyShareOp = (
     case '/host/state':
       if (body?.serverId !== record.serverId) return reply(403, { error: 'not-owner' });
       return reply(200, hostView(record, now));
+    case '/host/update': {
+      if (body?.serverId !== record.serverId) return reply(403, { error: 'not-owner' });
+      if (!record.access || record.kind !== 'walkthrough' || record.wantsAnswer || shareStatus(record, now) !== 'open'
+        || typeof body.blob !== 'string' || !body.blob.startsWith(`${record.id}.`)
+        || typeof body.timestamp !== 'number' || body.timestamp <= (record.updatedAt ?? 0)) {
+        return reply(409, { error: 'not-updatable' });
+      }
+      return reply(200, { id: record.id }, {
+        write: { ...record, blob: body.blob, updatedAt: body.timestamp }, deleteBlob: true,
+      });
+    }
     case '/host/close':
       if (body?.serverId !== record.serverId) return reply(403, { error: 'not-owner' });
       return close(record, now);

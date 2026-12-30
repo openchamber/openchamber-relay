@@ -48,11 +48,12 @@ export class ShareDurableObject implements DurableObject {
     const authHash = typeof body?.auth === 'string' ? await hashAuth(body.auth) : null;
     const now = Date.now();
 
-    const outcome = applyShareOp(await this.read(), pathname, body, authHash, now);
+    const previous = await this.read();
+    const outcome = applyShareOp(previous, pathname, body, authHash, now);
     if (outcome.write) {
       await this.state.storage.put(KEY_RECORD, outcome.write);
       if (outcome.wakeAt !== undefined) await this.state.storage.setAlarm(outcome.wakeAt);
-      if (outcome.deleteBlob) await this.env.SHARES.delete(shareBlobKey(outcome.write.id)).catch(() => {});
+      if (outcome.deleteBlob) await this.env.SHARES.delete(shareBlobKey(previous?.blob ?? outcome.write.id)).catch(() => {});
       if (outcome.nudge) await this.nudgeHost(outcome.write);
     }
     return json(outcome.body, outcome.status);
@@ -63,11 +64,11 @@ export class ShareDurableObject implements DurableObject {
     if (!record) return;
     const step = shareWakeStep(record, Date.now());
     if (step.action === 'purge') {
-      await this.env.SHARES.delete(shareBlobKey(record.id));
+      await this.env.SHARES.delete(shareBlobKey(record.blob ?? record.id));
       await this.state.storage.deleteAll();
       return;
     }
-    if (step.action === 'expire') await this.env.SHARES.delete(shareBlobKey(record.id));
+    if (step.action === 'expire') await this.env.SHARES.delete(shareBlobKey(record.blob ?? record.id));
     await this.state.storage.setAlarm(step.wakeAt);
   }
 

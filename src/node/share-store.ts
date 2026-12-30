@@ -2,7 +2,7 @@
 // ShareDurableObject + R2 pair. One directory holds, per share:
 //
 //   <id>.json  the record (src/core/share/state.ts): expiry, PIN gate, opens, at most one answer
-//   <id>.blob  the page ciphertext
+//   <id>.blob or <id>.<version>.blob  the current page ciphertext
 //
 // Both hold ciphertext and hashes only; the relay never sees a key. Writes go to a temp file that
 // is synced and renamed over the target, so a crash leaves the old file or the new one, never a
@@ -57,7 +57,10 @@ export const openFileShareStore = async ({ dir, nudge, sweepMs = SHARE_SWEEP_MS 
   await mkdir(dir, { recursive: true, mode: 0o700 });
 
   const recordPath = (id: string) => join(dir, `${id}.json`);
-  const blobPath = (id: string) => join(dir, `${id}.blob`);
+  const blobPath = (id: string) => {
+    if (!/^[A-Za-z0-9_-]{22}(?:\.[A-Za-z0-9_-]{22})?$/.test(id)) throw new Error('invalid blob id');
+    return join(dir, `${id}.blob`);
+  };
 
   // Makes a rename in the directory durable. Some platforms cannot fsync a directory (EISDIR,
   // EPERM, EINVAL, ...); there the rename stands without it rather than failing the write.
@@ -138,21 +141,19 @@ export const openFileShareStore = async ({ dir, nudge, sweepMs = SHARE_SWEEP_MS 
     const step = shareWakeStep(record, now);
     if (step.action === 'purge') {
       // A blob left behind here has no record anymore; the sweep removes it as an orphan.
-      await deleteBlobLater(record.id);
+      await deleteBlobLater(record.blob ?? record.id);
       await rm(recordPath(record.id), { force: true });
       return undefined;
     }
-    if (step.action === 'expire') await deleteBlobLater(record.id);
+    if (step.action === 'expire') await deleteBlobLater(record.blob ?? record.id);
     return record;
   };
 
   const backend: ShareBackend = {
     putBlob: async (id, body) => {
-      assertId(id);
       await writeAtomic(blobPath(id), new Uint8Array(body));
     },
     getBlob: async (id) => {
-      assertId(id);
       // Open first: a close or expiry that deletes the file after this still lets the read finish.
       let handle;
       try {
@@ -164,7 +165,6 @@ export const openFileShareStore = async ({ dir, nudge, sweepMs = SHARE_SWEEP_MS 
       return Readable.toWeb(handle.createReadStream()) as unknown as ReadableStream<Uint8Array>;
     },
     deleteBlob: async (id) => {
-      assertId(id);
       await deleteBlob(id);
     },
     op: (id: string, op: ShareOp, body?: Record<string, unknown>): Promise<ShareOpReply> => {
@@ -178,7 +178,7 @@ export const openFileShareStore = async ({ dir, nudge, sweepMs = SHARE_SWEEP_MS 
         if (outcome.write) {
           await writeAtomic(recordPath(id), JSON.stringify(outcome.write));
           // A failed delete is retried by the sweep at purge time.
-          if (outcome.deleteBlob) await deleteBlobLater(id);
+          if (outcome.deleteBlob) await deleteBlobLater(record?.blob ?? id);
           if (outcome.nudge) {
             try {
               nudge(outcome.write.serverId, id);
@@ -200,11 +200,10 @@ export const openFileShareStore = async ({ dir, nudge, sweepMs = SHARE_SWEEP_MS 
       console.log(`[relay] share sweep failed: ${error instanceof Error ? error.message : 'unknown'}`);
       return;
     }
-    const present = new Set(names);
     const now = Date.now();
     for (const name of names) {
       try {
-        const match = /^([A-Za-z0-9_-]{22})\.(json|blob)$/.exec(name);
+        const match = /^([A-Za-z0-9_-]{22})(?:\.[A-Za-z0-9_-]{22})?\.(json|blob)$/.exec(name);
         if (match?.[2] === 'json') {
           const id = match[1];
           await serialize(id, async () => {
@@ -213,14 +212,16 @@ export const openFileShareStore = async ({ dir, nudge, sweepMs = SHARE_SWEEP_MS 
           });
           continue;
         }
-        const orphanBlob = match?.[2] === 'blob' && !present.has(`${match[1]}.json`);
+        const orphanBlob = match?.[2] === 'blob';
         if (orphanBlob || name.endsWith('.tmp')) {
           const info = await stat(join(dir, name));
           if (now - info.mtimeMs < ORPHAN_AGE_MS) continue;
           if (orphanBlob) {
             const id = match![1];
             await serialize(id, async () => {
-              if (!(await readRecord(id))) await deleteBlob(id);
+              const record = await readRecord(id);
+              const blob = name.slice(0, -5);
+              if (!record || (record.blob ?? id) !== blob) await deleteBlob(blob);
             });
           } else {
             await rm(join(dir, name), { force: true });
